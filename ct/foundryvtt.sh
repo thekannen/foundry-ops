@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Scripts base for this repo: without it the engine looks for install/ and the in-container
 # `update` command in community-scripts/ProxmoxVE. Drop this line if contributed upstream.
-export COMMUNITY_SCRIPTS_URL="${COMMUNITY_SCRIPTS_URL:-https://raw.githubusercontent.com/fenrir22/foundry-ops/main}"
+export COMMUNITY_SCRIPTS_URL="${COMMUNITY_SCRIPTS_URL:-https://raw.githubusercontent.com/thekannen/foundry-ops/main}"
 # Engine pinned to a tested commit: every run executes it as root, and its main branch
 # changes without notice. Bump deliberately after a test install and update.
 export COMMUNITY_SCRIPTS_CORE_URL="${COMMUNITY_SCRIPTS_CORE_URL:-https://raw.githubusercontent.com/community-scripts/core/67be1bd9c5a6670ea9c4b351c822b71ba2e9a734}"

@@ -17,7 +17,7 @@ restore, staging clones and upgrade tooling follow (see [Roadmap](#roadmap)).
 ## Install (Proxmox VE host shell)
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/fenrir22/foundry-ops/main/ct/foundryvtt.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/thekannen/foundry-ops/main/ct/foundryvtt.sh)"
 ```
 
 The script creates the container (defaults: Debian 13, unprivileged, 2 cores, 4 GB RAM,
@@ -53,7 +53,7 @@ Every question has an environment variable, and the community-scripts engine tak
 ```bash
 TERM=xterm mode=default var_ctid=150 var_hostname=foundry \
   FOUNDRY_SOURCE='<timed url>' FOUNDRY_PROXY=no \
-  bash -c "$(curl -fsSL https://raw.githubusercontent.com/fenrir22/foundry-ops/main/ct/foundryvtt.sh)"
+  bash -c "$(curl -fsSL https://raw.githubusercontent.com/thekannen/foundry-ops/main/ct/foundryvtt.sh)"
 ```
 
 A Timed URL lives 5 minutes and is used after the container is created and updated, so
