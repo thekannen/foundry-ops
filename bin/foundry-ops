@@ -54,6 +54,10 @@ Usage: foundry-ops <command>
   rollback [--with-data | --keep-data] [--yes]
                                Return to the version before the last update.
                                --with-data also restores the backup made by that update.
+  check [version]              Which systems and modules do not declare support for a
+                               Foundry version (default: the next major one)
+  import <path> [--yes]        Replace user data with that of another Foundry server: its
+                               user data folder, or a .tar.gz or .zip of it
 
 FOUNDRY_BACKUP_DIR changes where backups go (default /var/backups/foundryvtt).
 USAGE
@@ -439,6 +443,183 @@ cmd_apply() {
   die "update failed; Foundry $old is running again"
 }
 
+# --- Moving in, and looking ahead -------------------------------------------
+
+# Tab-separated state, id, version and reason for every manifest named $1/*/$2 in user
+# data, judged against Foundry $3. States: ok, unverified, blocked, unreadable.
+judge_packages() {
+  local manifest
+  for manifest in "$DATA_DIR/Data/$1"/*/"$2"; do
+    [[ -f "$manifest" ]] || continue
+    jq -r --arg target "$3" '
+      def parts: if . == null or . == "" then null
+        else tostring | split(".") | map(tonumber? // 0) end;
+      # Compares only as many parts as both have: "13" covers every 13.x.
+      def cmp($a; $b): ([$a, $b] | map(length) | min) as $n
+        | if $a[:$n] < $b[:$n] then -1 elif $a[:$n] > $b[:$n] then 1 else 0 end;
+      ($target | parts) as $t
+      | (.compatibility // {}) as $c
+      | ($c.minimum // .minimumCoreVersion) as $min
+      | ($c.verified // .compatibleCoreVersion) as $ver
+      | $c.maximum as $max
+      | (if ($max | parts) and cmp($t; $max | parts) > 0 then ["blocked", "supports up to \($max)"]
+         elif ($min | parts) and cmp($t; $min | parts) < 0 then ["blocked", "needs at least \($min)"]
+         elif ($ver | parts) == null then ["unverified", "names no verified version"]
+         elif ($ver | parts)[0] < $t[0] then ["unverified", "verified for \($ver)"]
+         else ["ok", ""] end) as $r
+      | [$r[0], (.id // .name // "?"), (.version // "?"), $r[1]] | @tsv
+    ' "$manifest" 2>/dev/null || printf 'unreadable\t%s\t?\tbroken %s\n' "$(basename "$(dirname "$manifest")")" "$2"
+  done
+}
+
+cmd_check() {
+  local target="${1:-}" now kind manifest rows blocked=0 world title system state
+  local id version why
+  now="$(app_version "$APP_DIR/app")" || die "cannot read the installed Foundry version"
+  if [[ -z "$target" ]]; then target=$((${now%%.*} + 1)); fi
+  [[ "$target" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "not a Foundry version: $target"
+  echo "Installed: Foundry $now. Checking against $target."
+
+  local systems=""
+  for kind in systems modules; do
+    manifest="${kind%s}.json"
+    rows="$(judge_packages "$kind" "$manifest" "$target")"
+    if [[ "$kind" == systems ]]; then systems="$rows"; fi
+    echo
+    echo "${kind^}: $(grep -c '^ok' <<<"$rows" || true) of $(grep -c . <<<"$rows" || true) declare support"
+    # Blocked first; packages without a problem are only counted.
+    { grep -v '^ok' <<<"$rows" || true; } | sort | while IFS=$'\t' read -r state id version why; do
+      if [[ -n "$state" ]]; then printf '  %-11s %s %s (%s)\n' "$state" "$id" "$version" "$why"; fi
+    done
+    blocked=$((blocked + $(grep -c '^blocked' <<<"$rows" || true)))
+  done
+
+  echo
+  echo "Worlds:"
+  for world in "$DATA_DIR/Data/worlds"/*/world.json; do
+    [[ -f "$world" ]] || continue
+    title="$(jq -r '.title // .id // .name // "?"' "$world" 2>/dev/null)" || title="$(dirname "$world")"
+    system="$(jq -r '.system // "?"' "$world" 2>/dev/null)" || system="?"
+    state="$(awk -F'\t' -v id="$system" '$2 == id {print $1}' <<<"$systems")"
+    printf '  %s: system %s is %s\n' "$title" "$system" "${state:-not installed}"
+  done
+  echo
+  echo "This is what the installed versions declare; a newer version of a package may do better."
+  if ((blocked > 0)); then return 2; fi
+}
+
+# Highest Foundry generation that has opened a world under $1/worlds; 0 when unknown.
+newest_world() {
+  local world gen max=0
+  for world in "$1/worlds"/*/world.json; do
+    [[ -f "$world" ]] || continue
+    gen="$(jq -r '.coreVersion // empty | tostring | split(".")[0]' "$world" 2>/dev/null || true)"
+    if [[ "$gen" =~ ^[0-9]+$ && "$gen" -gt "$max" ]]; then max="$gen"; fi
+  done
+  echo "$max"
+}
+
+cmd_import() {
+  local src="" unpacked="" data root now worlds need free salt item
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    --yes) ASSUME_YES=yes ;;
+    -*) die "unknown option: $1" ;;
+    *) src="$1" ;;
+    esac
+    shift
+  done
+  [[ -e "$src" ]] || die "not found: ${src:-give the old user data folder, or a .tar.gz or .zip of it}"
+  src="$(realpath "$src")"
+  if [[ "$src/" == "$(realpath "$DATA_DIR")/"* ]]; then die "$src is this server's own data"; fi
+  now="$(app_version "$APP_DIR/app")" || die "cannot read the installed Foundry version"
+  for item in Data Config; do
+    if mountpoint -q "$DATA_DIR/$item"; then
+      die "$DATA_DIR/$item is a mount point; import cannot swap it. Mount $DATA_DIR as a whole instead."
+    fi
+  done
+
+  # Work beside the live data; it stays untouched until everything checks out.
+  EXTRACTED="$(mktemp -d "$DATA_DIR/.restore.XXXXXX")"
+  TMP_PATHS+=("$EXTRACTED")
+  if [[ -f "$src" ]]; then
+    unpacked="$EXTRACTED/unpacked"
+    mkdir "$unpacked"
+    say "unpacking $src"
+    case "${src,,}" in
+    *.zip)
+      # 1 is only a warning, usual for zips made on Windows.
+      unzip -q "$src" -d "$unpacked" || [[ $? -eq 1 ]] || die "cannot unpack $src"
+      ;;
+    *.tar.gz | *.tgz) tar -xzf "$src" --no-same-owner -C "$unpacked" || die "cannot unpack $src" ;;
+    *) die "not a folder, .tar.gz or .zip: $src" ;;
+    esac
+  fi
+
+  # The folder may be wrapped in others (/home/me/foundryuserdata/Data).
+  data=""
+  while IFS= read -r item; do
+    if [[ -d "$item/worlds" || -d "$(dirname "$item")/Config" ]]; then
+      data="$item"
+      break
+    fi
+  done < <(find "${unpacked:-$src}" -maxdepth 5 -name Data | awk '{print length($0) "\t" $0}' | sort -n | cut -f2-)
+  [[ -n "$data" ]] || die "no Foundry user data (a Data folder with worlds) in $src"
+  root="$(dirname "$data")"
+
+  worlds="$(newest_world "$data")"
+  if [[ "$worlds" -gt "${now%%.*}" ]]; then
+    die "a world there was last opened with Foundry $worlds and $now is installed: older versions cannot open it. Update first."
+  fi
+  if [[ -e "$root/Config/options.json.lock" ]]; then
+    say "WARNING: the old server looks like it is running, or was not shut down cleanly. Stop it before copying, or worlds may be damaged."
+  fi
+  confirm "Replace all Foundry user data here with $root ($(find "$data/worlds" -mindepth 2 -maxdepth 2 -name world.json 2>/dev/null | wc -l) worlds)?"
+
+  if [[ -n "$unpacked" ]]; then
+    mv "$data" "$EXTRACTED/Data"
+    if [[ -d "$root/Config" ]]; then mv "$root/Config" "$EXTRACTED/Config"; fi
+    rm -rf "$unpacked"
+  else
+    need="$(du -skL "$data" 2>/dev/null | cut -f1 || true)"
+    free="$(df -Pk "$DATA_DIR" | awk 'END {print $4}')"
+    if ((free < ${need:-0} + 102400)); then
+      die "not enough space in $DATA_DIR: about $((need / 1024 + 100)) MB needed, $((free / 1024)) MB free"
+    fi
+    say "copying $root"
+    # The trailing /. also follows a Data or Config that is itself a symlink.
+    mkdir "$EXTRACTED/Data"
+    cp -a "$data/." "$EXTRACTED/Data/"
+    if [[ -d "$root/Config" ]]; then
+      mkdir "$EXTRACTED/Config"
+      cp -a "$root/Config/." "$EXTRACTED/Config/"
+    fi
+  fi
+
+  # Port, proxy, UPnP and certificate paths describe a server, not its worlds: keep this
+  # one's. Only the salt comes along, if there is one, for the admin password.
+  mkdir -p "$EXTRACTED/Config"
+  salt="$(jq -c '.passwordSalt // empty' "$EXTRACTED/Config/options.json" 2>/dev/null || true)"
+  rm -rf "$EXTRACTED/Config/options.json" "$EXTRACTED/Config/options.json.lock"
+  if [[ -f "$DATA_DIR/Config/options.json" ]]; then
+    jq --argjson salt "${salt:-null}" 'if $salt then .passwordSalt = $salt else . end' \
+      "$DATA_DIR/Config/options.json" >"$EXTRACTED/Config/options.json"
+  fi
+  if [[ ! -f "$EXTRACTED/Config/license.json" && -f "$DATA_DIR/Config/license.json" ]]; then
+    cp "$DATA_DIR/Config/license.json" "$EXTRACTED/Config/"
+  fi
+  chmod -R u+rwX "$EXTRACTED/Data" "$EXTRACTED/Config"
+  chown -hR "$FVTT_USER:$FVTT_USER" "$EXTRACTED"
+  need="$(find "$EXTRACTED/Data" -xtype l | wc -l)"
+  if ((need > 0)); then say "WARNING: $need symlinks in the imported data point to nothing here; copy their targets over too"; fi
+
+  stop_service
+  commit_restore
+  start_service
+  wait_for_foundry || die "imported, but Foundry did not start"
+  say "imported $root. Foundry may ask you to confirm the license again. Worlds migrate when you open them."
+}
+
 cmd_status() {
   local prev
   echo "Foundry:   $(app_version "$APP_DIR/app" || echo unknown) ($(systemctl is-active "$SERVICE" || true))"
@@ -460,7 +641,7 @@ help | -h | --help)
   usage
   exit 0
   ;;
-status | backup | list | restore | rollback | pin-node | apply | write-launcher | wait) ;;
+status | version | check | import | backup | list | restore | rollback | pin-node | apply | write-launcher | wait) ;;
 *)
   usage >&2
   die "unknown command: $command"
@@ -471,7 +652,7 @@ esac
 [[ -d "$APP_DIR/app" ]] || die "no Foundry installation in $APP_DIR/app"
 
 case "$command" in
-backup | restore | rollback | pin-node | apply)
+backup | restore | import | rollback | pin-node | apply)
   # One change at a time: a scheduled backup must not run into an update.
   exec 9>"$APP_DIR/.lock"
   flock -n 9 || die "another foundry-ops command is running"
@@ -480,6 +661,9 @@ esac
 
 case "$command" in
 status) cmd_status ;;
+version) app_version "$APP_DIR/app" ;;
+check) cmd_check "$@" ;;
+import) cmd_import "$@" ;;
 backup) cmd_backup "$@" ;;
 list) cmd_list ;;
 restore) cmd_restore "$@" ;;

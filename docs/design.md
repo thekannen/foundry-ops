@@ -59,6 +59,11 @@ offline and can be tested without Proxmox (`tests/run.sh`, stand-in apps only).
   changes nothing. The replaced data is kept.
 - **Backups hold `Data/`, `Config/` and `foundry-ops.json`** (Foundry version, Node.js major,
   date), never the app. The version stops a restore of newer worlds onto an older Foundry.
+- **`import` leaves `options.json` behind.** Port, proxy and certificate paths belong to a
+  server, and a certificate path that does not exist here can stop Foundry from starting. Only
+  `passwordSalt`, if set, comes along with the admin password.
+- **`check` reads manifests on disk only**: no network, and it cannot see which modules a
+  world has enabled (that is in the world's database).
 - **Versions come from the app's `package.json`**: Foundry's in-app updater does not touch
   `/opt/foundryvtt/version`. It also makes no backup and keeps no previous version, so
   `rollback` only undoes an `update`.

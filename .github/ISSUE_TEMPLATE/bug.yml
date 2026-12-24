@@ -1,0 +1,43 @@
+name: Something does not work
+description: A problem with installing, updating, backing up or restoring
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste a Timed URL, license key or Foundry files.** Remove IP addresses and hostnames you want to keep private.
+  - type: dropdown
+    id: step
+    attributes:
+      label: What were you doing?
+      options: [Fresh install, update, backup or restore, rollback, import, Something else]
+    validations:
+      required: true
+  - type: input
+    id: pve
+    attributes:
+      label: Proxmox VE version
+      description: Run `pveversion` on the host.
+    validations:
+      required: true
+  - type: input
+    id: foundry
+    attributes:
+      label: Foundry version and package
+      placeholder: 14.368, Node.js package
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: What the script printed, from the first error on.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Status and log
+      description: In the container, `foundry-ops status` and `journalctl -u foundryvtt -n 50`, if it got that far.
+      render: text

@@ -2,7 +2,7 @@
 
 Self-hosting tooling for [Foundry Virtual Tabletop](https://foundryvtt.com/) on Proxmox VE.
 A [community-scripts](https://community-scripts.org/)-style LXC installer and updater, with
-backup, restore and rollback. Staging clones are next (see [Roadmap](#roadmap)).
+backup, restore, rollback and import. Staging clones are next (see [Roadmap](#roadmap)).
 
 > [!IMPORTANT]
 > **Foundry VTT is licensed software and is never part of this repo.** Nothing here contains,
@@ -65,6 +65,10 @@ Inside the container, run `update`. It asks for a new Timed URL, backs up `Data/
 `Config/` (unless you say no), swaps the app, matches Node.js and starts it. If the new
 version does not start, it goes back to the old one by itself.
 
+Before a major version, see what is not ready for it: `foundry-ops check 14` lists installed
+systems and modules that do not declare support, and which worlds use them. `update` shows
+the same list and asks before it changes anything.
+
 Back up the container (vzdump/PBS) first as well: these backups live inside it by default.
 
 ## Back up, restore, roll back
@@ -78,6 +82,8 @@ their next `update`.
 | `foundry-ops backup [--keep N]` | Archives user data to `/var/backups/foundryvtt`; `--keep` deletes all but the newest N |
 | `foundry-ops list` | Lists backups |
 | `foundry-ops restore <file>` | Replaces user data with a backup |
+| `foundry-ops check [version]` | Systems and modules that do not declare support for a Foundry version |
+| `foundry-ops import <path>` | Brings user data over from another server |
 | `foundry-ops rollback` | Returns to the version before the last update, with the Node.js it ran on |
 
 - **Foundry stops during a backup**, so its databases are consistent. Schedule it for when
@@ -105,24 +111,26 @@ their next `update`.
 | `/usr/local/bin/foundry-ops` | Backup, restore and rollback |
 | `foundryvtt.service` | systemd unit (replaces the wiki's pm2) |
 
-## Moving from a wiki-style install
+## Moving from another server
 
-The [wiki guide](https://foundryvtt.wiki/en/setup/linux-installation) puts data in
-`~/foundryuserdata` and runs pm2. Install fresh here, then copy only user data across:
+For a pm2 install from the [wiki guide](https://foundryvtt.wiki/en/setup/linux-installation),
+a Docker volume, or the desktop app. Install fresh here with the same or a newer Foundry
+version, then:
 
-```bash
-systemctl stop foundryvtt
-# copy the old Data/ and Config/ into /var/lib/foundryvtt/
-chown -R foundry:foundry /var/lib/foundryvtt
-systemctl start foundryvtt
-```
+1. **Stop the old server.** Copying a running one can damage worlds.
+2. Copy its user data folder (the one with `Data/` and `Config/` in it), or a `.tar.gz` or
+   `.zip` of it, into the container. For a file on the Proxmox host:
+   `pct push <ctid> foundry.tar.gz /root/foundry.tar.gz`
+3. In the container: `foundry-ops import /root/foundry.tar.gz`
 
-Check `Config/options.json` afterwards: an old `dataPath` or `port` there overrides nothing,
-but `proxySSL`/`hostname` come across as they were.
+It brings worlds, systems, modules, assets and the admin password, and keeps this server's
+port, proxy and UPnP settings. It refuses worlds last opened with a newer Foundry than the
+one installed. What was here before is set aside, not deleted.
 
 ## Roadmap
 
-- Clone to a staging container, to try an upgrade on a copy of your worlds.
+- Clone to a staging container, to try an upgrade on a copy of your worlds. Foundry's
+  license allows one instance that others can reach, so the clone must stay private to you.
 - Optional Caddy in the container for setups without a reverse proxy (wiki section C13+).
 - Test matrix: v12, v13, v14 Node packages; fresh install and update.
 - Decide on contributing upstream to community-scripts.

@@ -190,6 +190,21 @@ function update_script() {
   fetch_foundry "$ZIP_FILE" || exit 1
   stage_foundry "$ZIP_FILE" "$STAGING_DIR" || exit 1
 
+  # A new generation is what breaks systems and modules: say which before changing anything.
+  local current answer=""
+  current="$(foundry-ops version || true)"
+  if [[ "${current%%.*}" != "$FVTT_GEN" ]]; then
+    foundry-ops check "${FVTT_GEN}.${FVTT_BUILD}" || true
+    if [[ -z "${FOUNDRY_SOURCE:-}" && -t 0 ]]; then
+      read -r -p "${TAB3}Continue with the update? <Y/n> " answer
+      if [[ "${answer,,}" =~ ^(n|no)$ ]]; then
+        rm -rf "$STAGING_DIR"
+        msg_ok "Nothing was changed"
+        exit
+      fi
+    fi
+  fi
+
   # The running version keeps a copy of its own Node.js, so nothing below can strand it.
   foundry-ops pin-node || exit 1
   NODE_VERSION="$FVTT_NODE" setup_nodejs

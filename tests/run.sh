@@ -264,6 +264,84 @@ case_15() {
   exec 8>&-
 }
 
+package() { # package <systems|modules> <id> <compatibility JSON, merged into the manifest>
+  mkdir -p "$DATA/Data/$1/$2"
+  jq -n --arg id "$2" --argjson c "$3" '{id: $id, version: "1.0"} + $c' >"$DATA/Data/$1/$2/${1%s}.json"
+}
+
+case_16() {
+  setup "check"
+  package systems good '{"compatibility": {"minimum": "13", "verified": "14.360", "maximum": "14"}}'
+  package systems capped '{"compatibility": {"minimum": "11", "verified": "13.350", "maximum": "13"}}'
+  package modules untested '{"compatibility": {"minimum": 12, "verified": 13}}'
+  package modules toonew '{"compatibility": {"minimum": "14.370", "verified": "14.370"}}'
+  package modules ancient '{"minimumCoreVersion": "0.8", "compatibleCoreVersion": "9"}'
+  mkdir -p "$DATA/Data/modules/broken" "$DATA/Data/worlds/a"
+  echo '{' >"$DATA/Data/modules/broken/module.json"
+  echo '{"title": "Alpha", "system": "capped"}' >"$DATA/Data/worlds/a/world.json"
+  ops check 14.368
+  check "exit code 2 when blocked" test $? -eq 2
+  check "supported system is only counted" said "Systems: 1 of 2"
+  check "maximum" said "blocked .*capped 1.0 (supports up to 13)"
+  check "minimum build" said "blocked .*toonew 1.0 (needs at least 14.370)"
+  check "unverified" said "unverified .*untested 1.0 (verified for 13)"
+  check "old manifest fields" said "unverified .*ancient 1.0 (verified for 9)"
+  check "broken manifest" said "unreadable .*broken"
+  check "world" said "Alpha: system capped is blocked"
+  ops check
+  check "defaults to the next generation" said "against 14\."
+  check "rejects nonsense" fails ops check latest
+}
+
+old_server() { # old_server <dir> <generation>: user data as another install left it
+  mkdir -p "$1/Data/worlds/old" "$1/Config" "$1/Logs"
+  echo imported >"$1/Data/worlds/w.txt"
+  echo "{\"title\": \"Old\", \"coreVersion\": \"$2.300\"}" >"$1/Data/worlds/old/world.json"
+  echo '{"port": 1, "sslCert": "/gone.pem", "sslKey": "/gone.key", "passwordSalt": "s4lt"}' >"$1/Config/options.json"
+  echo hash >"$1/Config/admin.txt"
+}
+
+case_17() {
+  setup "import a folder"
+  local old="$WORK/home/foundryuserdata"
+  old_server "$old" 12
+  mkdir "$old/Config/options.json.lock"
+  check "needs --yes without a terminal" fails ops import "$WORK/home"
+  check "refusal changes nothing" world original
+  check "import succeeds" ops import "$WORK/home" --yes
+  check "warns about the lock" said "looks like it is running"
+  check "service is up on this server's port" serves "13.350 node22"
+  check "data is there" world imported
+  check "admin password too" test "$(cat "$DATA/Config/admin.txt")" = hash
+  check "with its salt" test "$(jq -r .passwordSalt "$DATA/Config/options.json")" = s4lt
+  check "old certificate paths are not" test "$(jq -r .sslCert "$DATA/Config/options.json")" = null
+  check "lock is gone" test ! -e "$DATA/Config/options.json.lock"
+  check "source is untouched" test -d "$old/Config/options.json.lock"
+  check "previous data kept" grep -rq original "$DATA"/replaced-*/Data/worlds/w.txt
+  check "no temp files left" test -z "$(find "$DATA" -name '.restore*')"
+  check "refuses its own data" fails ops import "$DATA" --yes
+}
+
+case_18() {
+  setup "import archives"
+  old_server "$WORK/a/FoundryVTT" 13
+  (cd "$WORK/a" && zip -qr "$WORK/a.zip" .)
+  tar -czf "$WORK/a.tar.gz" -C "$WORK/a/FoundryVTT" Data Config
+  check "zip" ops import "$WORK/a.zip" --yes
+  check "data is there" world imported
+  echo changed >"$DATA/Data/worlds/w.txt"
+  check "tar.gz" ops import "$WORK/a.tar.gz" --yes
+  check "data is there again" world imported
+  old_server "$WORK/b" 14
+  echo newer >"$WORK/b/Data/worlds/w.txt"
+  check "refuses worlds from a newer Foundry" fails ops import "$WORK/b" --yes
+  check "says why" said "older versions cannot open it"
+  mkdir "$WORK/empty"
+  check "refuses a folder without user data" fails ops import "$WORK/empty" --yes
+  check "data untouched" world imported
+  check "service is up" serves "13.350 node22"
+}
+
 # Each case gets its own folder, port and process, so they do not wait for each other.
 run_case() {
   WORK="$(mktemp -d "$TOP/work.XXXXXX")"
@@ -272,7 +350,7 @@ run_case() {
   systemctl stop foundryvtt
   echo "$PASS $FAIL" >"$TOP/result.$1"
 }
-CASES=15
+CASES=18
 for ((c = 1; c <= CASES; c++)); do run_case "$c" & done
 wait
 for ((c = 1; c <= CASES; c++)); do
