@@ -134,18 +134,19 @@ node_for_generation() {
   esac
 }
 
-# Wait for Foundry to answer on :30000 (license page or setup screen).
-wait_for_foundry() {
-  local _
-  for _ in {1..60}; do
-    # -s without -S: "connection refused" is expected until Foundry listens.
-    if curl -fs -o /dev/null http://127.0.0.1:30000; then
-      return 0
-    fi
-    sleep 1
-  done
-  msg_error "Foundry did not answer on port 30000. Check: journalctl -u foundryvtt"
-  return 1
+# Install or refresh the foundry-ops command (backup, restore, rollback) from this repo.
+install_foundry_ops() {
+  local url="${COMMUNITY_SCRIPTS_URL:-https://raw.githubusercontent.com/thekannen/foundry-ops/main}"
+  local dest=/usr/local/bin/foundry-ops
+  msg_info "Installing foundry-ops command"
+  if ! curl -fsSL --retry 3 "$url/bin/foundry-ops" -o "$dest.tmp" || ! bash -n "$dest.tmp"; then
+    rm -f "$dest.tmp"
+    msg_error "Could not download the foundry-ops command from $url"
+    return 1
+  fi
+  chmod 755 "$dest.tmp"
+  mv -f "$dest.tmp" "$dest"
+  msg_ok "Installed foundry-ops command"
 }
 
 # ---------------------------------------------------------------------------
@@ -170,6 +171,7 @@ else
   BEHIND_PROXY=no
 fi
 
+install_foundry_ops || exit 1
 mkdir -p "$APP_DIR"
 fetch_foundry "$ZIP_FILE" || exit 1
 stage_foundry "$ZIP_FILE" "$STAGING_DIR" || exit 1
@@ -184,20 +186,7 @@ mkdir -p "$DATA_DIR"
 echo "${FVTT_GEN}.${FVTT_BUILD}" >"$APP_DIR/version"
 
 # Launcher outside app/ so upgrades (ours or Foundry's in-app updater) can move main.js.
-cat <<'EOF' >"$APP_DIR/run.sh"
-#!/usr/bin/env bash
-# Started by foundryvtt.service. Finds main.js at run time: its path differs between
-# Foundry versions, and the in-app updater can change it.
-APP=/opt/foundryvtt/app
-for rel in main.js resources/app/main.js app/main.js; do
-  if [[ -f "$APP/$rel" ]]; then
-    exec /usr/bin/node "$APP/$rel" --dataPath=/var/lib/foundryvtt "$@"
-  fi
-done
-echo "Foundry main.js not found under $APP" >&2
-exit 1
-EOF
-chmod 755 "$APP_DIR/run.sh"
+foundry-ops write-launcher
 # The service user owns app/ too, so Foundry's in-app updater works.
 chown -R "$FVTT_USER:$FVTT_USER" "$APP_DIR/app" "$DATA_DIR"
 msg_ok "Installed Foundry VTT ${FVTT_GEN}.${FVTT_BUILD}"
@@ -251,7 +240,7 @@ if [[ -s "$OPTIONS" ]]; then
 else
   msg_warn "options.json not created yet; set upnp/proxy options in Foundry's setup screen"
 fi
-wait_for_foundry
+foundry-ops wait
 
 motd_ssh
 customize

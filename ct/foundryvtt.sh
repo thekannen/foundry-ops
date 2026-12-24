@@ -31,7 +31,6 @@ catch_errors
 
 APP_DIR=/opt/foundryvtt
 DATA_DIR=/var/lib/foundryvtt
-FVTT_USER=foundry
 STAGING_DIR="$APP_DIR/.staging"
 ZIP_FILE="$APP_DIR/.foundryvtt.zip"
 BACKUP_DIR=/var/backups/foundryvtt
@@ -146,18 +145,19 @@ node_for_generation() {
   esac
 }
 
-# Wait for Foundry to answer on :30000 (license page or setup screen).
-wait_for_foundry() {
-  local _
-  for _ in {1..60}; do
-    # -s without -S: "connection refused" is expected until Foundry listens.
-    if curl -fs -o /dev/null http://127.0.0.1:30000; then
-      return 0
-    fi
-    sleep 1
-  done
-  msg_error "Foundry did not answer on port 30000. Check: journalctl -u foundryvtt"
-  return 1
+# Install or refresh the foundry-ops command (backup, restore, rollback) from this repo.
+install_foundry_ops() {
+  local url="${COMMUNITY_SCRIPTS_URL:-https://raw.githubusercontent.com/thekannen/foundry-ops/main}"
+  local dest=/usr/local/bin/foundry-ops
+  msg_info "Installing foundry-ops command"
+  if ! curl -fsSL --retry 3 "$url/bin/foundry-ops" -o "$dest.tmp" || ! bash -n "$dest.tmp"; then
+    rm -f "$dest.tmp"
+    msg_error "Could not download the foundry-ops command from $url"
+    return 1
+  fi
+  chmod 755 "$dest.tmp"
+  mv -f "$dest.tmp" "$dest"
+  msg_ok "Installed foundry-ops command"
 }
 
 # ---------------------------------------------------------------------------
@@ -186,39 +186,24 @@ function update_script() {
   fi
 
   ensure_dependencies unzip jq
+  install_foundry_ops || exit 1
   fetch_foundry "$ZIP_FILE" || exit 1
   stage_foundry "$ZIP_FILE" "$STAGING_DIR" || exit 1
 
+  # The running version keeps a copy of its own Node.js, so nothing below can strand it.
+  foundry-ops pin-node || exit 1
   NODE_VERSION="$FVTT_NODE" setup_nodejs
 
-  msg_info "Stopping Service"
-  systemctl stop foundryvtt
-  msg_ok "Stopped Service"
-
-  if [[ "$backup_data" == yes ]]; then
-    msg_info "Archiving user data"
-    mkdir -p "$BACKUP_DIR"
-    local archive
-    archive="$BACKUP_DIR/foundryvtt-data-$(date +%Y-%m-%d_%H-%M-%S).tar.gz"
-    tar -czf "$archive" -C "$DATA_DIR" Data Config
-    msg_ok "Archived user data to ${archive}"
+  # Stops Foundry, backs up, swaps the app and starts it; goes back to the old version by
+  # itself if the new one does not start. No spinner: it prints its own progress.
+  echo -e "${TAB3}Installing Foundry VTT ${FVTT_GEN}.${FVTT_BUILD}"
+  if ! foundry-ops apply "$FVTT_ROOT" "$backup_data"; then
+    rm -rf "$STAGING_DIR"
+    msg_error "Update to ${FVTT_GEN}.${FVTT_BUILD} failed, see above."
+    exit 1
   fi
-
-  msg_info "Installing Foundry VTT ${FVTT_GEN}.${FVTT_BUILD}"
-  # One rollback slot: the previous app/ (not user data) is kept as app.prev.
-  rm -rf "$APP_DIR/app.prev"
-  mv "$APP_DIR/app" "$APP_DIR/app.prev"
-  mv "$FVTT_ROOT" "$APP_DIR/app"
   rm -rf "$STAGING_DIR"
-  chown -R "$FVTT_USER:$FVTT_USER" "$APP_DIR/app"
-  echo "${FVTT_GEN}.${FVTT_BUILD}" >"$APP_DIR/version"
-  msg_ok "Installed Foundry VTT ${FVTT_GEN}.${FVTT_BUILD}"
-
-  msg_info "Starting Service"
-  systemctl start foundryvtt
-  wait_for_foundry
-  msg_ok "Started Service"
-  msg_ok "Updated successfully! Previous version kept at ${APP_DIR}/app.prev"
+  msg_ok "Updated successfully! To go back: foundry-ops rollback"
   exit
 }
 

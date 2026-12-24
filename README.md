@@ -1,8 +1,8 @@
 # foundry-ops
 
 Self-hosting tooling for [Foundry Virtual Tabletop](https://foundryvtt.com/) on Proxmox VE.
-Starts with a [community-scripts](https://community-scripts.org/)-style LXC installer; backup,
-restore, staging clones and upgrade tooling follow (see [Roadmap](#roadmap)).
+A [community-scripts](https://community-scripts.org/)-style LXC installer and updater, with
+backup, restore and rollback. Staging clones are next (see [Roadmap](#roadmap)).
 
 > [!IMPORTANT]
 > **Foundry VTT is licensed software and is never part of this repo.** Nothing here contains,
@@ -61,18 +61,35 @@ fetch it right before running.
 
 ## Update
 
-Inside the container, run `update`. It asks for a new Timed URL, optionally archives `Data/` and `Config/` to
-`/var/backups/foundryvtt`, swaps the app, matches Node.js, and keeps the previous version in
-`/opt/foundryvtt/app.prev`. Back up the container (vzdump/PBS) first: a newer Foundry
-migrates worlds when it opens them, and that does not roll back.
+Inside the container, run `update`. It asks for a new Timed URL, backs up `Data/` and
+`Config/` (unless you say no), swaps the app, matches Node.js and starts it. If the new
+version does not start, it goes back to the old one by itself.
 
-Rollback of the app (not of migrated worlds):
+Back up the container (vzdump/PBS) first as well: these backups live inside it by default.
 
-```bash
-systemctl stop foundryvtt
-mv /opt/foundryvtt/app /opt/foundryvtt/app.bad && mv /opt/foundryvtt/app.prev /opt/foundryvtt/app
-systemctl start foundryvtt
-```
+## Back up, restore, roll back
+
+`foundry-ops` runs inside the container. Containers installed before it existed get it with
+their next `update`.
+
+| Command | What it does |
+|---|---|
+| `foundry-ops status` | Versions, service state, backups |
+| `foundry-ops backup [--keep N]` | Archives user data to `/var/backups/foundryvtt`; `--keep` deletes all but the newest N |
+| `foundry-ops list` | Lists backups |
+| `foundry-ops restore <file>` | Replaces user data with a backup |
+| `foundry-ops rollback` | Returns to the version before the last update, with the Node.js it ran on |
+
+- **Foundry stops during a backup**, so its databases are consistent. Schedule it for when
+  nobody plays, for example in root's crontab: `0 5 * * * /usr/local/bin/foundry-ops backup --keep 7`
+- **Going back a major version needs a data choice.** A newer Foundry migrates worlds when it
+  opens them, and older versions cannot read the result. `rollback --with-data` restores the
+  backup the update made; `--keep-data` is for when no world was opened since.
+- **Nothing is overwritten.** Data replaced by a restore or rollback stays in
+  `/var/lib/foundryvtt/replaced-<date>` until you delete it.
+- **Backups contain your license key and admin password hash**, and are readable by root only.
+  Copy them off the container: set `FOUNDRY_BACKUP_DIR` to a mounted share, or fetch them.
+- `restore` and `rollback` ask first; add `--yes` in scripts.
 
 ## Layout
 
@@ -80,8 +97,12 @@ systemctl start foundryvtt
 |---|---|
 | `/opt/foundryvtt/app` | Foundry itself (owned by `foundry`, so the in-app updater works) |
 | `/opt/foundryvtt/run.sh` | Launcher; finds `main.js` at run time (its path moved between versions) |
+| `/opt/foundryvtt/app.prev`, `node.prev` | The previous version and its Node.js, for `rollback` |
+| `/opt/foundryvtt/node` | Only when Foundry needs another Node.js than the system one, after a rollback |
 | `/opt/foundryvtt/version` | Version installed by these scripts |
 | `/var/lib/foundryvtt` | `--dataPath`: `Data/`, `Config/`, `Logs/` |
+| `/var/backups/foundryvtt` | Backups |
+| `/usr/local/bin/foundry-ops` | Backup, restore and rollback |
 | `foundryvtt.service` | systemd unit (replaces the wiki's pm2) |
 
 ## Moving from a wiki-style install
@@ -101,8 +122,7 @@ but `proxySSL`/`hostname` come across as they were.
 
 ## Roadmap
 
-- Backup / restore / clone-to-staging, ported from the Home-Scripts Foundry scripts and
-  parameterised for this layout.
+- Clone to a staging container, to try an upgrade on a copy of your worlds.
 - Optional Caddy in the container for setups without a reverse proxy (wiki section C13+).
 - Test matrix: v12, v13, v14 Node packages; fresh install and update.
 - Decide on contributing upstream to community-scripts.

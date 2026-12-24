@@ -1,0 +1,491 @@
+#!/usr/bin/env bash
+# Copyright (c) 2026 Aaron Kannengieser
+# License: MIT | https://github.com/thekannen/foundry-ops/raw/main/LICENSE
+#
+# Backup, restore and rollback for a foundry-ops container. Runs inside the container;
+# installed to /usr/local/bin/foundry-ops by the installer and by every `update`.
+# Backups hold your user data only, never Foundry itself.
+
+set -Eeuo pipefail
+
+# FOUNDRY_OPS_ROOT relocates everything; only the tests set it.
+ROOT="${FOUNDRY_OPS_ROOT:-}"
+APP_DIR="$ROOT/opt/foundryvtt"
+DATA_DIR="$ROOT/var/lib/foundryvtt"
+SYSTEM_NODE="${FOUNDRY_OPS_NODE:-/usr/bin/node}"
+FVTT_USER="${FOUNDRY_OPS_USER:-foundry}"
+BACKUP_DIR="${FOUNDRY_BACKUP_DIR:-$ROOT/var/backups/foundryvtt}"
+START_TIMEOUT="${FOUNDRY_START_TIMEOUT:-180}"
+SERVICE=foundryvtt
+
+RESTART=no    # yes while the service is down and must come back on any exit
+TMP_PATHS=()  # removed on exit
+BACKUP_FILE="" # set by make_backup
+EXTRACTED=""   # set by extract_backup
+
+say() { echo "foundry-ops: $*"; }
+die() {
+  echo "foundry-ops: $*" >&2
+  exit 1
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if [[ ${#TMP_PATHS[@]} -gt 0 ]]; then rm -rf "${TMP_PATHS[@]}" || true; fi
+  if [[ "$RESTART" == yes ]]; then
+    systemctl start "$SERVICE" || echo "foundry-ops: could not restart Foundry. Check: journalctl -u $SERVICE" >&2
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+usage() {
+  cat <<'USAGE'
+Usage: foundry-ops <command>
+
+  status                       Versions, service state and backups
+  backup [--keep N]            Archive user data; Foundry stops while it runs.
+                               --keep deletes all but the newest N backups.
+  list                         List backups
+  restore <file> [--yes]       Replace user data with a backup
+  rollback [--with-data | --keep-data] [--yes]
+                               Return to the version before the last update.
+                               --with-data also restores the backup made by that update.
+
+FOUNDRY_BACKUP_DIR changes where backups go (default /var/backups/foundryvtt).
+USAGE
+}
+
+confirm() {
+  local answer
+  [[ "$ASSUME_YES" == yes ]] && return 0
+  [[ -t 0 ]] || die "no terminal to confirm on: add --yes"
+  read -r -p "$1 <y/N> " answer
+  [[ "${answer,,}" =~ ^(y|yes)$ ]] || die "cancelled"
+}
+
+# --- Foundry and Node.js versions -------------------------------------------
+
+package_json() {
+  local rel
+  for rel in main.js resources/app/main.js app/main.js; do
+    if [[ -f "$1/$rel" ]]; then
+      echo "$(dirname "$1/$rel")/package.json"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# generation.build of the app in $1. Read from the app, not from the version file,
+# because Foundry's in-app updater does not touch that file.
+app_version() {
+  local pkg
+  pkg="$(package_json "$1")" && [[ -f "$pkg" ]] || return 1
+  jq -er '"\(.release.generation // (.version | split(".")[0])).\(.release.build // (.version | split(".")[1]))"' "$pkg"
+}
+
+# Node.js major the app in $1 needs (same rules as node_for_generation in ct/).
+app_node_major() {
+  local pkg major gen
+  pkg="$(package_json "$1")" || return 1
+  major="$(jq -r '.release.node_version // empty' "$pkg")"
+  if [[ ! "$major" =~ ^[0-9]+$ ]]; then
+    gen="$(app_version "$1")" || return 1
+    gen="${gen%%.*}"
+    if [[ "$gen" -ge 14 ]]; then major=24; elif [[ "$gen" -eq 13 ]]; then major=22; else major=20; fi
+  fi
+  echo "$major"
+}
+
+node_major() {
+  local v
+  v="$("$1" --version 2>/dev/null)" || return 1
+  v="${v#v}"
+  echo "${v%%.*}"
+}
+
+# $APP_DIR/node, when present, is the binary the current app runs on.
+active_node() {
+  if [[ -x "$APP_DIR/node" ]]; then echo "$APP_DIR/node"; else echo "$SYSTEM_NODE"; fi
+}
+
+write_launcher() {
+  cat >"$APP_DIR/run.sh.tmp" <<LAUNCHER
+#!/usr/bin/env bash
+# Started by foundryvtt.service; written by foundry-ops. Finds main.js at run time: its
+# path differs between Foundry versions, and the in-app updater can change it.
+# $APP_DIR/node exists only when the app needs another Node.js than the system one.
+APP="$APP_DIR/app"
+NODE="$SYSTEM_NODE"
+if [[ -x "$APP_DIR/node" ]]; then NODE="$APP_DIR/node"; fi
+for rel in main.js resources/app/main.js app/main.js; do
+  if [[ -f "\$APP/\$rel" ]]; then
+    exec "\$NODE" "\$APP/\$rel" --dataPath="$DATA_DIR" "\$@"
+  fi
+done
+echo "Foundry main.js not found under \$APP" >&2
+exit 1
+LAUNCHER
+  chmod 755 "$APP_DIR/run.sh.tmp"
+  mv -f "$APP_DIR/run.sh.tmp" "$APP_DIR/run.sh"
+}
+
+# --- Service ----------------------------------------------------------------
+
+stop_service() {
+  if systemctl is-active --quiet "$SERVICE"; then
+    RESTART=yes
+    systemctl stop "$SERVICE"
+  fi
+}
+
+start_service() {
+  RESTART=no
+  systemctl reset-failed "$SERVICE" 2>/dev/null || true
+  systemctl start "$SERVICE"
+}
+
+# Any HTTP answer counts: a route prefix, a login redirect or a 404 all mean it is up.
+wait_for_foundry() {
+  local options="$DATA_DIR/Config/options.json" port="" scheme=http i restarts
+  for ((i = 0; i < START_TIMEOUT; i++)); do
+    # Read each time: on a first start Foundry has not written the file yet.
+    port="$(jq -r '.port // empty' "$options" 2>/dev/null || true)"
+    if [[ -n "$(jq -r 'select(.sslCert and .sslKey) | "ssl"' "$options" 2>/dev/null || true)" ]]; then
+      scheme=https
+    fi
+    if curl -sk --max-time 5 -o /dev/null "$scheme://127.0.0.1:${port:-30000}/"; then return 0; fi
+    # Do not sit out the timeout when Foundry crashes on every start.
+    restarts="$(systemctl show -p NRestarts --value "$SERVICE" 2>/dev/null || true)"
+    if [[ "$restarts" =~ ^[0-9]+$ && "$restarts" -ge 3 ]]; then break; fi
+    sleep 1
+  done
+  echo "foundry-ops: Foundry did not answer on port ${port:-30000}. Check: journalctl -u $SERVICE" >&2
+  return 1
+}
+
+# --- Backup and restore -----------------------------------------------------
+
+# Archives user data to BACKUP_FILE. The service must already be stopped.
+make_backup() {
+  local version need free meta name
+  local item
+  for item in Data Config; do
+    [[ -L "$DATA_DIR/$item" ]] && die "$DATA_DIR/$item is a symlink, so a backup would miss its contents. Mount the storage there instead."
+    [[ -d "$DATA_DIR/$item" ]] || die "$DATA_DIR/$item not found: nothing to back up"
+  done
+  version="$(app_version "$APP_DIR/app")" || version=unknown
+  # Leave an existing directory's mode alone: it may be a share that refuses chmod.
+  [[ -d "$BACKUP_DIR" ]] || (umask 077 && mkdir -p "$BACKUP_DIR") || die "cannot create $BACKUP_DIR"
+
+  # Uncompressed size: maps and audio barely compress.
+  need="$(du -skc "$DATA_DIR/Data" "$DATA_DIR/Config" | awk 'END {print $1}')"
+  free="$(df -Pk "$BACKUP_DIR" | awk 'END {print $4}')"
+  if ((free < need + 102400)); then
+    die "not enough space in $BACKUP_DIR: about $((need / 1024 + 100)) MB needed, $((free / 1024)) MB free"
+  fi
+
+  name="$BACKUP_DIR/foundryvtt-$version-$(date +%Y-%m-%d_%H-%M-%S)"
+  while [[ -e "$name.tar.gz" ]]; do name+="x"; done
+  meta="$(mktemp -d)"
+  TMP_PATHS+=("$meta" "$name.partial")
+  jq -n --arg v "$version" --arg n "$(app_node_major "$APP_DIR/app" || true)" --arg d "$(date -Is)" \
+    '{format: 1, foundry: $v, node: $n, created: $d}' >"$meta/foundry-ops.json"
+  # Config holds the license key and admin password hash: root only.
+  (umask 077 && tar -czf "$name.partial" -C "$meta" foundry-ops.json -C "$DATA_DIR" Data Config) ||
+    die "backup failed"
+  mv "$name.partial" "$name.tar.gz"
+  BACKUP_FILE="$name.tar.gz"
+  say "backed up to $BACKUP_FILE ($(du -h "$BACKUP_FILE" | cut -f1))"
+}
+
+# Foundry version a backup was made with; empty for archives older than this tool.
+backup_version() {
+  tar -xzOf "$1" --occurrence=1 foundry-ops.json 2>/dev/null | jq -r '.foundry // empty' 2>/dev/null || true
+}
+
+# Unpacks $1 next to the live data, so a bad archive or a full disk changes nothing.
+extract_backup() {
+  EXTRACTED="$(mktemp -d "$DATA_DIR/.restore.XXXXXX")"
+  TMP_PATHS+=("$EXTRACTED")
+  local item
+  for item in Data Config; do
+    if mountpoint -q "$DATA_DIR/$item"; then
+      die "$DATA_DIR/$item is a mount point; restore cannot swap it. Mount $DATA_DIR as a whole instead."
+    fi
+  done
+  tar -xzf "$1" -C "$EXTRACTED" Data Config || die "cannot unpack $1; user data was not changed"
+  [[ -d "$EXTRACTED/Data" && -d "$EXTRACTED/Config" && ! -L "$EXTRACTED/Data" && ! -L "$EXTRACTED/Config" ]] ||
+    die "$1 is not a Foundry backup; user data was not changed"
+  chown -hR "$FVTT_USER:$FVTT_USER" "$EXTRACTED"
+}
+
+# Swaps the extracted data in. The service must be stopped.
+commit_restore() {
+  local aside item
+  aside="$DATA_DIR/replaced-$(date +%Y-%m-%d_%H-%M-%S)"
+  while [[ -e "$aside" ]]; do aside+="x"; done
+  mkdir -m 700 "$aside"
+  for item in Data Config; do
+    if [[ -e "$DATA_DIR/$item" ]]; then mv "$DATA_DIR/$item" "$aside/$item"; fi
+    mv "$EXTRACTED/$item" "$DATA_DIR/$item"
+  done
+  say "the data that was replaced is in $aside; delete it once you are happy"
+}
+
+prune_backups() {
+  local keep="$1" protected file n=0
+  protected="$(cat "$APP_DIR/backup.prev" 2>/dev/null || true)"
+  while IFS= read -r file; do
+    n=$((n + 1))
+    # Never the one `rollback --with-data` needs.
+    if ((n > keep)) && [[ "$file" != "$protected" ]]; then
+      rm -f "$file"
+      say "deleted old backup $file"
+    fi
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'foundryvtt-*.tar.gz' -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
+}
+
+cmd_backup() {
+  local keep=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    --keep)
+      keep="${2:-}"
+      [[ "$keep" =~ ^[1-9][0-9]*$ ]] || die "--keep needs a number, 1 or more"
+      shift 2
+      ;;
+    *) die "unknown option: $1" ;;
+    esac
+  done
+  local was_running
+  stop_service
+  was_running="$RESTART"
+  make_backup
+  if [[ "$was_running" == yes ]]; then start_service; fi
+  if [[ -n "$keep" ]]; then prune_backups "$keep"; fi
+}
+
+cmd_list() {
+  local file found=no
+  while IFS= read -r file; do
+    found=yes
+    printf '%6s  %s\n' "$(du -h "$file" | cut -f1)" "$file"
+  done < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name '*.tar.gz' 2>/dev/null | sort)
+  if [[ "$found" == no ]]; then echo "No backups in $BACKUP_DIR"; fi
+}
+
+cmd_restore() {
+  local file="" from now
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    --yes) ASSUME_YES=yes ;;
+    -*) die "unknown option: $1" ;;
+    *) file="$1" ;;
+    esac
+    shift
+  done
+  [[ -f "$file" ]] || die "backup not found: ${file:-give a file, see foundry-ops list}"
+  now="$(app_version "$APP_DIR/app")" || die "cannot read the installed Foundry version"
+  from="$(backup_version "$file")"
+  if [[ "$from" =~ ^[0-9]+\. && "${from%%.*}" -gt "${now%%.*}" ]]; then
+    die "this backup is from Foundry $from and $now is installed: older versions cannot open newer worlds. Update first."
+  fi
+  confirm "Replace all Foundry user data with $file (Foundry ${from:-version unknown})?"
+  extract_backup "$file"
+  stop_service
+  commit_restore
+  start_service
+  wait_for_foundry || die "restored, but Foundry did not start"
+  say "restored $file"
+}
+
+# --- Versions: apply and roll back ------------------------------------------
+
+# Exchanges app and app.prev with the Node.js each runs on. $1: node for app.prev's
+# app, or empty for the system one. The caller has stopped the service.
+swap_versions() {
+  local next_node="$1"
+  # Copy first: it is the only step here that can run out of disk.
+  TMP_PATHS+=("$APP_DIR/node.old" "$APP_DIR/node.new")
+  cp "$(active_node)" "$APP_DIR/node.old"
+  if [[ -n "$next_node" ]]; then cp "$next_node" "$APP_DIR/node.new"; fi
+  mv "$APP_DIR/app" "$APP_DIR/app.swap"
+  mv "$APP_DIR/app.prev" "$APP_DIR/app"
+  mv "$APP_DIR/app.swap" "$APP_DIR/app.prev"
+  rm -f "$APP_DIR/node"
+  if [[ -n "$next_node" ]]; then mv "$APP_DIR/node.new" "$APP_DIR/node"; fi
+  mv "$APP_DIR/node.old" "$APP_DIR/node.prev"
+  app_version "$APP_DIR/app" >"$APP_DIR/version" || true
+}
+
+# Node.js for app.prev: the system one when its major fits (it gets apt updates),
+# else the copy kept by the update. Prints nothing for the system one.
+node_for_prev() {
+  local need kept
+  # What it last ran on beats the table: the user may have chosen another major.
+  # No node.prev means it was updated before foundry-ops kept one.
+  if kept="$(node_major "$APP_DIR/node.prev")"; then
+    need="$kept"
+  else
+    need="$(app_node_major "$APP_DIR/app.prev")" || die "app.prev is not a Foundry install"
+  fi
+  if [[ "$(node_major "$SYSTEM_NODE" || true)" == "$need" ]]; then return 0; fi
+  if [[ -n "$kept" ]]; then
+    echo "$APP_DIR/node.prev"
+    return 0
+  fi
+  die "the previous version needs Node.js $need, which is not installed and was not kept. Install it, then run rollback again."
+}
+
+cmd_rollback() {
+  local data="" now prev node backup=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    --with-data) data=yes ;;
+    --keep-data) data=no ;;
+    --yes) ASSUME_YES=yes ;;
+    *) die "unknown option: $1" ;;
+    esac
+    shift
+  done
+  [[ -d "$APP_DIR/app.prev" ]] || die "no previous version to roll back to"
+  now="$(app_version "$APP_DIR/app")" || now=unknown
+  prev="$(app_version "$APP_DIR/app.prev")" || die "cannot read the previous version"
+  node="$(node_for_prev)"
+  backup="$(cat "$APP_DIR/backup.prev" 2>/dev/null || true)"
+  if [[ ! -f "$backup" ]]; then backup=""; fi
+
+  if [[ -z "$data" ]]; then
+    if [[ "$now" != unknown && "${prev%%.*}" -ge "${now%%.*}" ]]; then
+      data=no
+    else
+      die "Foundry $prev cannot open worlds that $now has migrated. Choose:
+  --with-data  restore the backup made before the update (${backup:-none found}); later changes are set aside
+  --keep-data  keep the current data, if no world was opened since the update"
+    fi
+  fi
+  if [[ "$data" == yes && -z "$backup" ]]; then
+    die "no backup from the last update. Use --keep-data, then foundry-ops restore <file>."
+  fi
+
+  confirm "Roll back from Foundry $now to $prev$([[ "$data" == yes ]] && echo " and restore $backup")?"
+  if [[ "$data" == yes ]]; then extract_backup "$backup"; fi
+  stop_service
+  swap_versions "$node"
+  if [[ "$data" == yes ]]; then commit_restore; fi
+  rm -f "$APP_DIR/backup.prev"
+  write_launcher
+  start_service
+  wait_for_foundry || die "rolled back to $prev, but it did not start"
+  say "rolled back to Foundry $prev; $now is kept as app.prev"
+}
+
+# Internal, for update: keep the running app on its own Node.js while the system one
+# is replaced. From here on a failed update still leaves a working Foundry.
+cmd_pin_node() {
+  if [[ ! -x "$APP_DIR/node" ]]; then
+    TMP_PATHS+=("$APP_DIR/node.tmp")
+    cp "$SYSTEM_NODE" "$APP_DIR/node.tmp"
+    mv "$APP_DIR/node.tmp" "$APP_DIR/node"
+  fi
+  write_launcher
+}
+
+# Internal, for update: apply <unpacked app> <yes|no: back up first>. Goes back to the
+# old version by itself if the new one does not start.
+cmd_apply() {
+  local root="$1" want_backup="$2" old new node
+  new="$(app_version "$root")" || die "no Foundry app in $root"
+  old="$(app_version "$APP_DIR/app")" || old=unknown
+  [[ -x "$APP_DIR/node" ]] || die "run pin-node first"
+  chown -hR "$FVTT_USER:$FVTT_USER" "$root"
+
+  stop_service
+  if [[ "$want_backup" == yes ]]; then make_backup; fi
+
+  rm -rf "$APP_DIR/app.prev" "$APP_DIR/backup.prev"
+  mv "$APP_DIR/app" "$APP_DIR/app.prev"
+  mv "$root" "$APP_DIR/app"
+  mv -f "$APP_DIR/node" "$APP_DIR/node.prev"
+  if [[ -n "$BACKUP_FILE" ]]; then echo "$BACKUP_FILE" >"$APP_DIR/backup.prev"; fi
+  echo "$new" >"$APP_DIR/version"
+
+  if start_service && wait_for_foundry; then
+    say "Foundry $new is running; $old is kept for rollback"
+    return 0
+  fi
+
+  say "Foundry $new did not start; going back to $old"
+  systemctl stop "$SERVICE" || true
+  RESTART=yes
+  # The new version may have changed data while starting (a world set to auto-launch).
+  # It never answered, so nobody has made changes that this would lose. The app goes
+  # first: if the data cannot be restored, at least the old version is back.
+  node="$(node_for_prev)"
+  swap_versions "$node"
+  if [[ -n "$BACKUP_FILE" ]]; then
+    extract_backup "$BACKUP_FILE"
+    commit_restore
+  fi
+  # app.prev is now the version that failed, not something to roll back to.
+  rm -rf "$APP_DIR/app.prev" "$APP_DIR/node.prev" "$APP_DIR/backup.prev"
+  start_service
+  wait_for_foundry || die "$old did not start either"
+  die "update failed; Foundry $old is running again"
+}
+
+cmd_status() {
+  local prev
+  echo "Foundry:   $(app_version "$APP_DIR/app" || echo unknown) ($(systemctl is-active "$SERVICE" || true))"
+  echo "Node.js:   $("$(active_node)" --version || echo unknown)$([[ -x "$APP_DIR/node" ]] && echo ' (kept copy, no apt updates)')"
+  if prev="$(app_version "$APP_DIR/app.prev" 2>/dev/null)"; then echo "Previous:  $prev"; else echo "Previous:  none"; fi
+  echo "User data: $(du -sh "$DATA_DIR" | cut -f1) in $DATA_DIR"
+  echo "Backups:"
+  cmd_list
+}
+
+# ----------------------------------------------------------------------------
+
+ASSUME_YES=no
+command="${1:-help}"
+if [[ $# -gt 0 ]]; then shift; fi
+
+case "$command" in
+help | -h | --help)
+  usage
+  exit 0
+  ;;
+status | backup | list | restore | rollback | pin-node | apply | write-launcher | wait) ;;
+*)
+  usage >&2
+  die "unknown command: $command"
+  ;;
+esac
+
+[[ -n "$ROOT" || "$(id -u)" -eq 0 ]] || die "run as root"
+[[ -d "$APP_DIR/app" ]] || die "no Foundry installation in $APP_DIR/app"
+
+case "$command" in
+backup | restore | rollback | pin-node | apply)
+  # One change at a time: a scheduled backup must not run into an update.
+  exec 9>"$APP_DIR/.lock"
+  flock -n 9 || die "another foundry-ops command is running"
+  ;;
+esac
+
+case "$command" in
+status) cmd_status ;;
+backup) cmd_backup "$@" ;;
+list) cmd_list ;;
+restore) cmd_restore "$@" ;;
+rollback) cmd_rollback "$@" ;;
+pin-node) cmd_pin_node ;;
+apply) cmd_apply "$@" ;;
+write-launcher) write_launcher ;;
+wait) wait_for_foundry ;;
+esac

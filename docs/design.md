@@ -40,6 +40,29 @@ The URL is valid for 5 minutes. Everything slow (container creation, OS update, 
 packages) runs before the prompt; the download starts right after it. Node.js is installed
 after the download because the right Node major depends on the Foundry version in the zip.
 
+## Backup, update and rollback
+
+`bin/foundry-ops` is installed into the container by the installer and refreshed by every
+`update`, from the same `COMMUNITY_SCRIPTS_URL`. It does not use the engine, so it works
+offline and can be tested without Proxmox (`tests/run.sh`, stand-in apps only).
+
+- **Each version keeps its Node.js.** v13 does not run on Node 24 and v14 needs it, and the
+  engine purges the old package. So `update` first copies the `node` binary in use to
+  `/opt/foundryvtt/node`, which `run.sh` prefers. Until the swap, the old version does not
+  depend on the system Node.js; after it, the copy becomes `node.prev` for `rollback`. A
+  rolled-back app uses the system Node.js again if the major matches: the copy gets no apt
+  updates.
+- **Any failure brings Foundry back.** Once the service is stopped, every exit restarts it.
+  A new version that does not answer (180 s, `FOUNDRY_START_TIMEOUT`, or 3 crashes) is
+  replaced by the old one, and the data restored if a backup was made.
+- **Restores unpack beside the live data, then rename**, so a bad archive or full disk
+  changes nothing. The replaced data is kept.
+- **Backups hold `Data/`, `Config/` and `foundry-ops.json`** (Foundry version, Node.js major,
+  date), never the app. The version stops a restore of newer worlds onto an older Foundry.
+- **Versions come from the app's `package.json`**: Foundry's in-app updater does not touch
+  `/opt/foundryvtt/version`. It also makes no backup and keeps no previous version, so
+  `rollback` only undoes an `update`.
+
 ## Differences from the wiki guide
 
 | Wiki | Here | Why |

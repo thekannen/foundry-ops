@@ -33,4 +33,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck ct/*.sh install/*.sh
+      - run: shellcheck ct/*.sh install/*.sh bin/foundry-ops tests/run.sh
+
+  tests:
+    # Stand-in apps only: no Foundry files, license or Proxmox needed.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tests/run.sh
